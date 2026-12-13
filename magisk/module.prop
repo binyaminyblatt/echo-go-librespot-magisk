@@ -1,0 +1,6 @@
+id=go_librespot
+name=Echo Go-Librespot
+version=v1.0.0
+versionCode=100
+author=binyaminyblatt
+description=Native go-librespot (ZeroConf Spotify Connect) + AAudio pipe daemon for Echo Show 5 (cronos / LineageOS 18.1). Zero APK, zero login.
