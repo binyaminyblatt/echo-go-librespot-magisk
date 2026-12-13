@@ -11,7 +11,7 @@ permissions:
 env:
   GO_LIBRESPOT_TAG: v0.10.8
   GO_LIBRESPOT_VERSION: 0.10.8
-  MODULE_VERSION: v1.0.0
+  MODULE_VERSION: v1.0.1
   ANDROID_API: "30"
   OGG_VER: 1.3.5
   VORBIS_VER: 1.3.7
@@ -71,7 +71,6 @@ jobs:
           cd /tmp/src
           curl -fsSL "https://downloads.xiph.org/releases/vorbis/libvorbis-${VORBIS_VER}.tar.xz" | tar -xJ
           cd "libvorbis-${VORBIS_VER}"
-          # Strip -mno-ieee-fp which clang rejects on ARM
           sed -i 's/-mno-ieee-fp//g' configure
           CFLAGS="-O2 -fPIC -I$SYSROOT/include" LDFLAGS="-L$SYSROOT/lib" \
           ./configure \
@@ -127,10 +126,26 @@ jobs:
           "$STRIP" "$GITHUB_WORKSPACE/dist/bin/aaudio_pipe"
           file "$GITHUB_WORKSPACE/dist/bin/aaudio_pipe"
 
-      - name: Build go-librespot (android/arm GOARM=7)
+      - name: Build go-librespot (android/arm GOARM=7, linux clienttoken identity)
         run: |
           git clone --depth 1 --branch "$GO_LIBRESPOT_TAG" https://github.com/devgianlu/go-librespot.git /tmp/src/go-librespot
           cd /tmp/src/go-librespot
+          # Spotify clienttoken.spotify.com rejects empty NativeAndroidData{} with HTTP 400.
+          # Report Linux desktop platform data while keeping GOOS=android build tags (ALSA stubbed).
+          sed -i \
+            -e 's/return spotifypb\.Os_OS_ANDROID/return spotifypb.Os_OS_LINUX/' \
+            -e 's/return spotifypb\.Platform_PLATFORM_ANDROID_ARM/return spotifypb.Platform_PLATFORM_LINUX_ARM/' \
+            -e 's/case "android":$/case "android_unused":/' \
+            platform.go
+          # Specifically restore android case in GetPlatformSpecificData to fall through with linux
+          python3 -c '
+          p = open("platform.go").read()
+          p = p.replace("case \"android_unused\":\n\t\treturn spotifypb.Os_OS_LINUX", "case \"android\":\n\t\treturn spotifypb.Os_OS_LINUX")
+          p = p.replace("case \"android_unused\":\n\t\treturn spotifypb.Platform_PLATFORM_LINUX_ARM", "case \"android\":\n\t\treturn spotifypb.Platform_PLATFORM_LINUX_ARM")
+          p = p.replace("case \"android_unused\":\n\t\treturn &clienttokenpb.PlatformSpecificData{\n\t\t\tData: &clienttokenpb.PlatformSpecificData_Android{\n\t\t\t\tAndroid: &clienttokenpb.NativeAndroidData{},\n\t\t\t},\n\t\t}", "case \"android\":\n\t\treturn &clienttokenpb.PlatformSpecificData{\n\t\t\tData: &clienttokenpb.PlatformSpecificData_DesktopLinux{\n\t\t\t\tDesktopLinux: &clienttokenpb.NativeDesktopLinuxData{},\n\t\t\t},\n\t\t}")
+          open("platform.go", "w").write(p)
+          '
+          grep -n -C 2 "DesktopLinux\|Os_OS_LINUX\|PLATFORM_LINUX_ARM" platform.go
           export GOOS=android
           export GOARCH=arm
           export GOARM=7
@@ -150,6 +165,8 @@ jobs:
         run: |
           mkdir -p "$GITHUB_WORKSPACE/pkg/bin"
           cp "$GITHUB_WORKSPACE/magisk/module.prop" "$GITHUB_WORKSPACE/pkg/"
+          sed -i "s/^version=.*/version=${MODULE_VERSION}/" "$GITHUB_WORKSPACE/pkg/module.prop"
+          sed -i "s/^versionCode=.*/versionCode=101/" "$GITHUB_WORKSPACE/pkg/module.prop"
           cp "$GITHUB_WORKSPACE/magisk/service.sh" "$GITHUB_WORKSPACE/pkg/"
           cp "$GITHUB_WORKSPACE/magisk/customize.sh" "$GITHUB_WORKSPACE/pkg/"
           cp "$GITHUB_WORKSPACE/dist/bin/go-librespot" "$GITHUB_WORKSPACE/pkg/bin/"
@@ -172,6 +189,4 @@ jobs:
           name: Echo Go-Librespot Magisk ${{ env.MODULE_VERSION }}
           files: go_librespot-magisk-${{ env.MODULE_VERSION }}.zip
           body: |
-            Native no-APK Magisk module for Echo Show 5 2nd Gen (`cronos` / LineageOS 18.1 / `armeabi-v7a`):
-            - `go-librespot` ${{ env.GO_LIBRESPOT_TAG }} (`android/arm` GOARM=7, ZeroConf Spotify Connect)
-            - `aaudio_pipe` (native AAudio FIFO output, mixes with View Assist TTS/chimes)
+            Fix `clienttoken: 400` on Android: report `DesktopLinux` platform metadata to Spotify `clienttoken.spotify.com` while keeping `GOOS=android` build tags (ALSA stubbed) and native `aaudio_pipe`.
