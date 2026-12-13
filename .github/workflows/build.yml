@@ -1,0 +1,177 @@
+name: Build Echo Go-Librespot Magisk Module
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GO_LIBRESPOT_TAG: v0.10.8
+  GO_LIBRESPOT_VERSION: 0.10.8
+  MODULE_VERSION: v1.0.0
+  ANDROID_API: "30"
+  OGG_VER: 1.3.5
+  VORBIS_VER: 1.3.7
+  FLAC_VER: 1.4.3
+  MPG123_VER: 1.32.10
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config cmake ninja-build curl xz-utils zip file
+
+      - name: Setup Go 1.25.5
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.5"
+
+      - name: Setup Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Export NDK toolchain env
+        run: |
+          TOOLCHAIN="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64"
+          echo "NDK_PATH=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "CC=$TOOLCHAIN/bin/armv7a-linux-androideabi${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "CXX=$TOOLCHAIN/bin/armv7a-linux-androideabi${ANDROID_API}-clang++" >> "$GITHUB_ENV"
+          echo "AR=$TOOLCHAIN/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$TOOLCHAIN/bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=$TOOLCHAIN/bin/llvm-strip" >> "$GITHUB_ENV"
+          echo "SYSROOT=/tmp/android-sysroot" >> "$GITHUB_ENV"
+          mkdir -p /tmp/android-sysroot /tmp/src
+
+      - name: Build static libogg
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/ogg/libogg-${OGG_VER}.tar.xz" | tar -xJ
+          cd "libogg-${OGG_VER}"
+          CFLAGS="-O2 -fPIC" ./configure \
+            --host=arm-linux-androideabi \
+            --prefix="$SYSROOT" \
+            --enable-static --disable-shared
+          make -j"$(nproc)"
+          make install
+
+      - name: Build static libvorbis
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/vorbis/libvorbis-${VORBIS_VER}.tar.xz" | tar -xJ
+          cd "libvorbis-${VORBIS_VER}"
+          # Strip -mno-ieee-fp which clang rejects on ARM
+          sed -i 's/-mno-ieee-fp//g' configure
+          CFLAGS="-O2 -fPIC -I$SYSROOT/include" LDFLAGS="-L$SYSROOT/lib" \
+          ./configure \
+            --host=arm-linux-androideabi \
+            --prefix="$SYSROOT" \
+            --with-ogg="$SYSROOT" \
+            --enable-static --disable-shared
+          make -j"$(nproc)"
+          make install
+
+      - name: Build static libflac
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/flac/flac-${FLAC_VER}.tar.xz" | tar -xJ
+          cd "flac-${FLAC_VER}"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DCMAKE_INSTALL_PREFIX="$SYSROOT" \
+            -DCMAKE_FIND_ROOT_PATH="$SYSROOT" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_CXXLIBS=OFF \
+            -DBUILD_PROGRAMS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_DOCS=OFF \
+            -DINSTALL_MANPAGES=OFF \
+            -DWITH_OGG=ON
+          cmake --build build -j"$(nproc)"
+          cmake --install build
+
+      - name: Build static libmpg123
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.sourceforge.net/project/mpg123/mpg123/${MPG123_VER}/mpg123-${MPG123_VER}.tar.bz2" | tar -xj
+          cd "mpg123-${MPG123_VER}"
+          CFLAGS="-O2 -fPIC" ./configure \
+            --host=arm-linux-androideabi \
+            --prefix="$SYSROOT" \
+            --enable-static --disable-shared \
+            --with-cpu=generic_fpu \
+            --with-audio=dummy
+          make -j"$(nproc)"
+          make install
+
+      - name: Build aaudio_pipe
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist/bin"
+          "$CC" -O2 -Wall -Wextra -o "$GITHUB_WORKSPACE/dist/bin/aaudio_pipe" \
+            "$GITHUB_WORKSPACE/aaudio_pipe.c" -laaudio
+          "$STRIP" "$GITHUB_WORKSPACE/dist/bin/aaudio_pipe"
+          file "$GITHUB_WORKSPACE/dist/bin/aaudio_pipe"
+
+      - name: Build go-librespot (android/arm GOARM=7)
+        run: |
+          git clone --depth 1 --branch "$GO_LIBRESPOT_TAG" https://github.com/devgianlu/go-librespot.git /tmp/src/go-librespot
+          cd /tmp/src/go-librespot
+          export GOOS=android
+          export GOARCH=arm
+          export GOARM=7
+          export CGO_ENABLED=1
+          export PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig"
+          export CGO_CFLAGS="-I$SYSROOT/include"
+          export CGO_LDFLAGS="-L$SYSROOT/lib -lvorbisfile -lvorbis -lFLAC -lmpg123 -logg -lm"
+          go build -trimpath \
+            -ldflags="-s -w -X github.com/devgianlu/go-librespot.version=${GO_LIBRESPOT_VERSION}" \
+            -o "$GITHUB_WORKSPACE/dist/bin/go-librespot" \
+            ./cmd/daemon
+          "$STRIP" "$GITHUB_WORKSPACE/dist/bin/go-librespot"
+          file "$GITHUB_WORKSPACE/dist/bin/go-librespot"
+          ls -lh "$GITHUB_WORKSPACE/dist/bin/"
+
+      - name: Package Magisk module zip
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/pkg/bin"
+          cp "$GITHUB_WORKSPACE/magisk/module.prop" "$GITHUB_WORKSPACE/pkg/"
+          cp "$GITHUB_WORKSPACE/magisk/service.sh" "$GITHUB_WORKSPACE/pkg/"
+          cp "$GITHUB_WORKSPACE/magisk/customize.sh" "$GITHUB_WORKSPACE/pkg/"
+          cp "$GITHUB_WORKSPACE/dist/bin/go-librespot" "$GITHUB_WORKSPACE/pkg/bin/"
+          cp "$GITHUB_WORKSPACE/dist/bin/aaudio_pipe" "$GITHUB_WORKSPACE/pkg/bin/"
+          chmod 755 "$GITHUB_WORKSPACE/pkg/service.sh" "$GITHUB_WORKSPACE/pkg/customize.sh" "$GITHUB_WORKSPACE/pkg/bin/"*
+          cd "$GITHUB_WORKSPACE/pkg"
+          zip -r9 "$GITHUB_WORKSPACE/go_librespot-magisk-${MODULE_VERSION}.zip" .
+          ls -lh "$GITHUB_WORKSPACE/go_librespot-magisk-${MODULE_VERSION}.zip"
+
+      - name: Upload Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: go_librespot-magisk-${{ env.MODULE_VERSION }}
+          path: go_librespot-magisk-${{ env.MODULE_VERSION }}.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.MODULE_VERSION }}
+          name: Echo Go-Librespot Magisk ${{ env.MODULE_VERSION }}
+          files: go_librespot-magisk-${{ env.MODULE_VERSION }}.zip
+          body: |
+            Native no-APK Magisk module for Echo Show 5 2nd Gen (`cronos` / LineageOS 18.1 / `armeabi-v7a`):
+            - `go-librespot` ${{ env.GO_LIBRESPOT_TAG }} (`android/arm` GOARM=7, ZeroConf Spotify Connect)
+            - `aaudio_pipe` (native AAudio FIFO output, mixes with View Assist TTS/chimes)
